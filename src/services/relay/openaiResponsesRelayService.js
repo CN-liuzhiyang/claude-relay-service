@@ -9,6 +9,7 @@ const config = require('../../../config/config')
 const crypto = require('crypto')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
+const { tryFailover } = require('../../utils/openaiFailover')
 const {
   createRequestDetailMeta,
   extractOpenAICacheReadTokens
@@ -213,6 +214,11 @@ class OpenAIResponsesRelayService {
             code: 'rate_limit_exceeded',
             resets_in_seconds: resetsInSeconds
           }
+        }
+        // 还没向客户端写任何内容：交给外层换账号重发，客户端无感
+        if (tryFailover(req, res, account.id, { sse: false, body: errorResponse })) {
+          logger.warn(`🔁 OpenAI-Responses account ${account.id} hit 429, failing over`)
+          return
         }
         return res.status(429).json(errorResponse)
       }

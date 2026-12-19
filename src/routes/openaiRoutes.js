@@ -20,6 +20,7 @@ const {
   extractOpenAICacheReadTokens
 } = require('../utils/requestDetailHelper')
 const requestBodyRuleService = require('../services/requestBodyRuleService')
+const { initFailover, tryFailover, sendSavedRateLimit } = require('../utils/openaiFailover')
 
 // Codex CLI 系统提示词（非 Codex CLI 客户端请求时注入，统一端点也使用）
 const CODEX_CLI_INSTRUCTIONS =
@@ -292,7 +293,8 @@ async function getOpenAIAuthToken(apiKeyData, sessionId = null, requestedModel =
 }
 
 // 主处理函数，供两个路由共享
-const handleResponses = async (req, res) => {
+const handleResponsesOnce = async (req, res) => {
+  const failover = req._failover || { attempts: 0, tried: new Set(), saved: null }
   let upstream = null
   let accountId = null
   let accountType = 'openai'
@@ -328,36 +330,39 @@ const handleResponses = async (req, res) => {
     const compactRoute = isCompactResponsesRoute(req)
     const shouldUseToggleControlledFlow = standardResponsesRoute && !compactRoute
 
-    if (shouldUseToggleControlledFlow) {
-      const shouldApplyCodexAdaptation =
-        apiKeyData.enableOpenAIResponsesCodexAdaptation === true && !isCodexCLI
-      const shouldApplyPayloadRules = apiKeyData.enableOpenAIResponsesPayloadRules === true
+    // 故障转移重发时请求体已经改写过，不再重复改写
+    if (failover.attempts === 0) {
+      if (shouldUseToggleControlledFlow) {
+        const shouldApplyCodexAdaptation =
+          apiKeyData.enableOpenAIResponsesCodexAdaptation === true && !isCodexCLI
+        const shouldApplyPayloadRules = apiKeyData.enableOpenAIResponsesPayloadRules === true
 
-      if (shouldApplyCodexAdaptation) {
+        if (shouldApplyCodexAdaptation) {
+          normalizeGpt5ModelForCodex(req.body)
+          applyCodexCliAdaptation(req.body)
+          logger.info('📝 Standard Responses request applied Codex CLI adaptation')
+        } else if (isCodexCLI) {
+          logger.info('✅ Codex CLI request detected, forwarding current payload')
+        } else {
+          logger.info('📦 Standard Responses request is passing through without Codex adaptation')
+        }
+
+        if (shouldApplyPayloadRules) {
+          req.body = requestBodyRuleService.applyRules(
+            req.body,
+            apiKeyData.openaiResponsesPayloadRules
+          )
+          logger.info('🧩 Standard Responses request applied API key payload rules')
+        }
+      } else {
         normalizeGpt5ModelForCodex(req.body)
-        applyCodexCliAdaptation(req.body)
-        logger.info('📝 Standard Responses request applied Codex CLI adaptation')
-      } else if (isCodexCLI) {
-        logger.info('✅ Codex CLI request detected, forwarding current payload')
-      } else {
-        logger.info('📦 Standard Responses request is passing through without Codex adaptation')
-      }
 
-      if (shouldApplyPayloadRules) {
-        req.body = requestBodyRuleService.applyRules(
-          req.body,
-          apiKeyData.openaiResponsesPayloadRules
-        )
-        logger.info('🧩 Standard Responses request applied API key payload rules')
-      }
-    } else {
-      normalizeGpt5ModelForCodex(req.body)
-
-      if (!isCodexCLI && !req._fromUnifiedEndpoint) {
-        applyCodexCliAdaptation(req.body)
-        logger.info('📝 Non-Codex CLI request detected, applying Codex CLI adaptation')
-      } else {
-        logger.info('✅ Codex CLI request detected, forwarding as-is')
+        if (!isCodexCLI && !req._fromUnifiedEndpoint) {
+          applyCodexCliAdaptation(req.body)
+          logger.info('📝 Non-Codex CLI request detected, applying Codex CLI adaptation')
+        } else {
+          logger.info('✅ Codex CLI request detected, forwarding as-is')
+        }
       }
     }
 
@@ -381,11 +386,29 @@ const handleResponses = async (req, res) => {
     }
 
     // 使用调度器选择账户
-    ;({ accessToken, accountId, accountType, proxy, account } = await getOpenAIAuthToken(
-      apiKeyData,
-      sessionId,
-      schedulerModel
-    ))
+    try {
+      ;({ accessToken, accountId, accountType, proxy, account } = await getOpenAIAuthToken(
+        apiKeyData,
+        sessionId,
+        schedulerModel
+      ))
+    } catch (selectError) {
+      // 故障转移重发时选不到备用账号：把第一次的 429 原样还给客户端
+      if (failover.attempts > 0 && failover.saved) {
+        logger.warn(
+          `🔁 No fallback OpenAI account available (${selectError.message}), returning original 429`
+        )
+        return sendSavedRateLimit(res, failover.saved)
+      }
+      throw selectError
+    }
+
+    if (failover.attempts > 0 && failover.tried.has(accountId)) {
+      logger.warn(
+        `🔁 Scheduler returned already rate-limited account ${accountId}, returning original 429`
+      )
+      return sendSavedRateLimit(res, failover.saved)
+    }
 
     // 如果是 OpenAI-Responses 账户，使用专门的中继服务处理
     if (accountType === 'openai-responses') {
@@ -527,6 +550,12 @@ const handleResponses = async (req, res) => {
           message: 'The usage limit has been reached',
           resets_in_seconds: resetsInSeconds
         }
+      }
+
+      // 还没向客户端写任何内容：换一个账号重发，客户端无感
+      if (tryFailover(req, res, accountId, { sse: isStream, body: errorResponse })) {
+        logger.warn(`🔁 OpenAI account ${accountId} hit 429, failing over to another account`)
+        return
       }
 
       if (isStream) {
@@ -951,6 +980,20 @@ const handleResponses = async (req, res) => {
     if (!res.headersSent) {
       res.status(status).json(responsePayload)
     }
+  }
+}
+
+// 带故障转移的入口：上游 429 且还没写响应时，换账号重发（最多 3 次）
+const handleResponses = async (req, res) => {
+  const failover = initFailover(req)
+  for (;;) {
+    await handleResponsesOnce(req, res)
+    if (!failover.retry) {
+      return
+    }
+    failover.retry = false
+    failover.attempts += 1
+    logger.info(`🔁 Failover attempt ${failover.attempts}/${failover.max} for ${req.originalUrl}`)
   }
 }
 
