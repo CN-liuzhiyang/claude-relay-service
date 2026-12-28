@@ -21,7 +21,8 @@ function tryFailover(req, res, accountId, saved) {
   if (!failover) {
     return false
   }
-  if (res.headersSent || res.writableEnded || req.destroyed || res.destroyed) {
+  // 不能用 req.destroyed：Node 16+ 请求体读完后它就是 true，会把正常请求误判成客户端断开
+  if (res.headersSent || res.writableEnded || req.aborted || res.destroyed) {
     return false
   }
   if (failover.attempts >= failover.max) {

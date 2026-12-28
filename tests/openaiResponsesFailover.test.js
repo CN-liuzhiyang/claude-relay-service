@@ -78,7 +78,8 @@ function makeReq() {
     body: { model: 'gpt-5', stream: true, input: [] },
     path: '/responses',
     originalUrl: '/openai/responses',
-    destroyed: false,
+    destroyed: true, // 真实请求在请求体读完后就是 true
+    aborted: false,
     on: jest.fn(),
     once: jest.fn()
   }
