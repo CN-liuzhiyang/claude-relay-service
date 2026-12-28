@@ -21,6 +21,7 @@ const {
 } = require('../utils/requestDetailHelper')
 const requestBodyRuleService = require('../services/requestBodyRuleService')
 const { initFailover, tryFailover, sendSavedRateLimit } = require('../utils/openaiFailover')
+const { sendWithEncryptedReasoningRetry } = require('../utils/encryptedReasoningRetry')
 
 // Codex CLI 系统提示词（非 Codex CLI 客户端请求时注入，统一端点也使用）
 const CODEX_CLI_INSTRUCTIONS =
@@ -466,17 +467,11 @@ const handleResponsesOnce = async (req, res) => {
       ? 'https://chatgpt.com/backend-api/codex/responses/compact'
       : 'https://chatgpt.com/backend-api/codex/responses'
 
-    // 根据 stream 参数决定请求类型
-    if (isStream) {
-      // 流式请求
-      upstream = await axios.post(codexEndpoint, req.body, {
-        ...axiosConfig,
-        responseType: 'stream'
-      })
-    } else {
-      // 非流式请求
-      upstream = await axios.post(codexEndpoint, req.body, axiosConfig)
-    }
+    // 流式请求取原始流；历史里有本账号解不开的加密思考时，去掉后重发一次
+    const requestConfig = isStream ? { ...axiosConfig, responseType: 'stream' } : axiosConfig
+    upstream = await sendWithEncryptedReasoningRetry(req, res, accountId, () =>
+      axios.post(codexEndpoint, req.body, requestConfig)
+    )
 
     const codexUsageSnapshot = openaiAccountService.extractCodexUsageHeaders(upstream.headers)
     if (codexUsageSnapshot) {

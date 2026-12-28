@@ -10,6 +10,7 @@ const crypto = require('crypto')
 const LRUCache = require('../../utils/lruCache')
 const upstreamErrorHelper = require('../../utils/upstreamErrorHelper')
 const { tryFailover } = require('../../utils/openaiFailover')
+const { sendWithEncryptedReasoningRetry } = require('../../utils/encryptedReasoningRetry')
 const {
   createRequestDetailMeta,
   extractOpenAICacheReadTokens
@@ -182,7 +183,9 @@ class OpenAIResponsesRelayService {
       })
 
       // 发送请求
-      const response = await axios(requestOptions)
+      const response = await sendWithEncryptedReasoningRetry(req, res, account.id, () =>
+        axios({ ...requestOptions, data: req.body })
+      )
 
       // 处理 429 限流错误
       if (response.status === 429) {
